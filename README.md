@@ -117,7 +117,7 @@ are not accepted as user requests.
 
 You can also allow anyone in direct messages. In groups, the default trigger is an `@mention`, an addressed
 `/ask@your_bot` command, or a reply to the bot. An optional mode handles every
-text message.
+message.
 
 Existing installations keep their request permissions and owner-only admission
 when upgrading from versions without the admission setting. Updates do not
@@ -156,8 +156,15 @@ Private reasoning and tool arguments/output are excluded from progress updates.
 All connector-generated service messages are English, including setup, progress,
 clarification instructions and errors. User messages, agent commentary, question
 content and final answers keep their original language.
-This first release accepts text messages. Media input, voice transcription,
-channel posts and Telegram Business connections are not implemented. Images in
+This release accepts text, media captions and Telegram's structured messages.
+Forwarded messages keep their original source. Polls and quizzes arrive with
+numbered options, the known correct answer and any explanation; contact cards,
+venues and locations, dice, game cards, checklists with completion state, and
+every media type arrive as a readable description such as `[Photo 1280×720]` or
+`[Document report.pdf · application/pdf]`. Replying to one of the bot's messages
+addresses it even when the reply itself is a forwarded card.
+Media files are not downloaded, voice transcription is not implemented, and
+channel posts and Telegram Business connections are not supported. Images in
 agent Markdown remain links; diagrams and formulas are not rendered to images.
 
 ## Optional Git synchronization

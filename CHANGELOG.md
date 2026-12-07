@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Accept Telegram's structured and forwarded messages instead of only plain
+  text: polls and quizzes keep numbered options, the known correct answer and
+  explanations; contact cards, venues, locations, dice, game cards, checklists,
+  invoices, giveaways, captions and media descriptions reach the agent as
+  readable text together with the original forwarding source. Replying to the
+  bot addresses it even when the reply is not text, and service messages are
+  ignored.
+
 ## 0.2.3
 
 - Deliver native clarification answers without waiting behind the foreground
