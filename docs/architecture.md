@@ -41,6 +41,17 @@ routes without deleting earlier agents.
 - `sync.ts` serializes Git integration by common repository directory and pins
   the fetched commit before touching a conversation worktree.
 
+Request content is normalized before authorization and dispatch. `shared/content.ts`
+turns text, media captions and Telegram's structured messages into one readable
+request: polls and quizzes keep numbered options plus the correct answer and
+explanation when Telegram exposes them, and contact, venue, location, dice, game
+and invoice cards, checklists, giveaways, stories and media type labels are
+rendered as text. The original forwarding source is added as a prefix, and
+`text_link` URLs are appended where the visible label hides them. Entity offsets
+stay UTF-16 and apply to whichever body Telegram sent, text or caption. Files are
+not downloaded; only their descriptions reach the agent. Service messages with
+no participant content are ignored.
+
 The server uses a separately authenticated local SDK session for startup without
 an app. Lifecycle callbacks follow ZeroSub continuation labels and mark native
 question receipts answered. No model provider is implemented or intercepted.
