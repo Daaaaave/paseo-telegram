@@ -13,6 +13,7 @@ import { Router, AgentQueue, isCurrentRoute } from "./routing.ts";
 import { BotsAdapter } from "./bots.ts";
 import { connectLocalDaemon, type DaemonConnection } from "./daemon.ts";
 import { collectPages } from "./pages.ts";
+import { refreshLinkedAgent } from "./agents.ts";
 
 export class Manager {
   readonly registry: Registry;
@@ -132,6 +133,7 @@ export class Manager {
           }
           return true;
         },
+        (agentId) => this.daemon!.refreshAgent(agentId),
       );
       const bridge = new Bridge(
         telegram,
@@ -257,9 +259,10 @@ export class Manager {
         : []) {
         if (!target) continue;
         if (target.kind === "agent") {
-          const snapshot = await daemon!.api.agents
-            .ref(target.agentId)
-            .refresh();
+          const snapshot = await refreshLinkedAgent(
+            daemon!.api.agents.ref(target.agentId),
+            (agentId) => daemon!.refreshAgent(agentId),
+          );
           if (
             !snapshot ||
             snapshot.agent.archivedAt ||
@@ -416,7 +419,7 @@ export class Manager {
     ]);
     return {
       agents: agents.entries
-        .filter(({ agent }) => !agent.archivedAt && agent.status !== "closed")
+        .filter(({ agent }) => !agent.archivedAt)
         .map(({ agent }) => ({
           id: agent.id,
           title: agent.title || "Untitled chat",

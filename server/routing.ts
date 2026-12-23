@@ -10,7 +10,7 @@ import type { Store, Job, State } from "./store.ts";
 import { BotsAdapter } from "./bots.ts";
 import { synchronizeWorktree, syncContext, syncBlockedReply } from "./sync.ts";
 import { waitForTask } from "./questions.ts";
-import { refreshLinkedAgent } from "./agents.ts";
+import { refreshLinkedAgent, type ResumeAgent } from "./agents.ts";
 
 const run = promisify(execFile);
 export function isCurrentRoute(
@@ -76,18 +76,27 @@ export class Router {
   private readonly store: Store;
   private readonly connection: () => Connection;
   private readonly canBind: (agentId: string, key: string) => boolean;
+  private readonly resumeAgent?: ResumeAgent;
   constructor(
     api: PaseoApi,
     bots: BotsAdapter,
     store: Store,
     connection: () => Connection,
     canBind: (agentId: string, key: string) => boolean = () => true,
+    resumeAgent?: ResumeAgent,
   ) {
     this.api = api;
     this.bots = bots;
     this.store = store;
     this.connection = connection;
     this.canBind = canBind;
+    this.resumeAgent = resumeAgent;
+  }
+  refreshAgent(agentId: string) {
+    return refreshLinkedAgent(
+      this.api.agents.ref(agentId),
+      this.resumeAgent,
+    );
   }
   key(message: TelegramMessage): string {
     return `${this.store.state.aliases[String(message.chat.id)] ?? message.chat.id}:${message.message_thread_id ?? 0}`;
@@ -152,7 +161,7 @@ export class Router {
           "This Paseo chat is already bound to another Telegram conversation. Enable shared history explicitly or choose a different chat.",
         );
       id = target.agentId;
-      const snapshot = await refreshLinkedAgent(this.api.agents.ref(id));
+      const snapshot = await this.refreshAgent(id);
       if (
         !snapshot ||
         snapshot.agent.archivedAt ||
@@ -278,7 +287,7 @@ export class Router {
       const checkout = state.conversations[identity.key];
       if (!checkout?.folder || !checkout.branch)
         throw new UserFacingError("The linked Git worktree is unavailable");
-      const current = await refreshLinkedAgent(this.api.agents.ref(id));
+      const current = await this.refreshAgent(id);
       if (
         current?.agent.activeTurn ||
         current?.agent.status === "running" ||

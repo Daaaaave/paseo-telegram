@@ -8,6 +8,8 @@ import { Store } from "../server/store.ts";
 import { Manager } from "../server/manager.ts";
 import { collectPages } from "../server/pages.ts";
 import { Telegram, TelegramError } from "../server/telegram.ts";
+import type { DaemonConnection } from "../server/daemon.ts";
+import type { PaseoApi } from "@getpaseo/client";
 import { policySchema } from "../shared/config.ts";
 import { saveRpc, reviewRpc } from "../shared/contracts.ts";
 
@@ -221,4 +223,116 @@ test("destination discovery follows every page and detects broken pagination", a
     })),
     /repeated page cursor/,
   );
+});
+
+
+async function destinationFixture(
+  agents: { id: string; title: string; workspaceId: string; status: string; archivedAt: string | null }[],
+) {
+  const root = await mkdtemp(join(tmpdir(), "paseo-telegram-destinations-"));
+  const registry = new Registry(root);
+  await registry.load();
+  let config = await registry.add("Demo", `123456789:${"x".repeat(35)}`, {
+    id: 77,
+    username: "demo_help_bot",
+  });
+  config = await registry.update({ ...config, enabled: false });
+  const resumed: string[] = [];
+  const loaded = new Set<string>();
+  const emptyPage = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+  const daemon: DaemonConnection = {
+    api: {
+      agents: {
+        list: async () => ({
+          entries: agents.map((agent) => ({ agent })),
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+        ref: (id: string) => ({
+          id,
+          refresh: async () => ({
+            agent: {
+              id,
+              title: agents.find((value) => value.id === id)?.title ?? "Chat",
+              workspaceId: "wks_test",
+              status: loaded.has(id) ? "idle" : "closed",
+              archivedAt: null,
+            },
+          }),
+        }),
+      },
+      workspaces: { list: async () => emptyPage },
+      providers: { snapshot: async () => ({ entries: [] }) },
+    } as unknown as PaseoApi,
+    invoke: async () => {
+      throw new Error("paseo-bots is not installed");
+    },
+    refreshAgent: async (id) => {
+      resumed.push(id);
+      loaded.add(id);
+    },
+    serverId: null,
+    close: async () => {},
+  };
+  const manager = new Manager(
+    root,
+    root,
+    async () => daemon,
+    () =>
+      ({
+        call: async () => {
+          throw new Error("stop test receiver");
+        },
+      }) as unknown as Telegram,
+  );
+  manager.start();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if ((manager as unknown as { daemon: unknown }).daemon) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok((manager as unknown as { daemon: unknown }).daemon);
+  return { manager, config, resumed, loaded };
+}
+
+test("destination choices include dormant chats and omit archived chats", async () => {
+  const f = await destinationFixture([
+    { id: "closed-chat", title: "Dormant", workspaceId: "wks", status: "closed", archivedAt: null },
+    { id: "active-chat", title: "Resident", workspaceId: "wks", status: "idle", archivedAt: null },
+    { id: "archived-chat", title: "Archived", workspaceId: "wks", status: "closed", archivedAt: "2026-12-01T00:00:00.000Z" },
+  ]);
+  try {
+    const choices = await f.manager.choices();
+    assert.deepEqual(
+      choices.agents.map((agent) => ({ id: agent.id, title: agent.title })),
+      [
+        { id: "closed-chat", title: "Dormant" },
+        { id: "active-chat", title: "Resident" },
+      ],
+    );
+  } finally {
+    await f.manager.stop();
+  }
+});
+
+test("saving a dormant chat resumes it before accepting the destination", async () => {
+  const f = await destinationFixture([
+    { id: "saved-chat", title: "Saved", workspaceId: "wks", status: "closed", archivedAt: null },
+  ]);
+  try {
+    const input = saveRpc.input.parse({
+      id: f.config.id,
+      revision: f.config.revision,
+      name: f.config.name,
+      enabled: true,
+      target: { kind: "agent", agentId: "saved-chat", sharedHistory: true },
+      bindings: {},
+      policy: f.config.policy,
+    });
+    const saved = await f.manager.save(input);
+    assert.equal(saved.target?.kind, "agent");
+    if (saved.target?.kind === "agent")
+      assert.equal(saved.target.agentId, "saved-chat");
+    assert.deepEqual(f.resumed, ["saved-chat"]);
+  } finally {
+    await f.manager.stop();
+  }
 });

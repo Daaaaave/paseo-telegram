@@ -23,7 +23,6 @@ import {
 } from "./questions.ts";
 import { AgentQueue, Router } from "./routing.ts";
 import { syncIncompleteReply, syncIsComplete } from "./sync.ts";
-import { refreshLinkedAgent } from "./agents.ts";
 
 const FALLBACK =
   "The task needs attention in Paseo. Check its chat before sending the request again.";
@@ -51,18 +50,21 @@ export class Bridge {
   readonly router: Router;
   private readonly connection: () => Connection;
   private readonly queue: AgentQueue;
+  private readonly retryMs: number;
   constructor(
     telegram: Telegram,
     store: Store,
     router: Router,
     connection: () => Connection,
     queue: AgentQueue,
+    retryMs = 5000,
   ) {
     this.telegram = telegram;
     this.store = store;
     this.router = router;
     this.connection = connection;
     this.queue = queue;
+    this.retryMs = retryMs;
   }
   get queued() {
     return this.tasks.size;
@@ -112,8 +114,9 @@ export class Bridge {
     this.running = true;
     this.lifetime = this.loop()
       .catch(() => {
-        this.lastError =
-          "Telegram receiver stopped. Check the connection and enable it again.";
+        if (!this.signal.aborted)
+          this.lastError =
+            "Telegram receiver stopped. Check the connection and enable it again.";
       })
       .finally(() => {
         this.running = false;
@@ -155,25 +158,54 @@ export class Bridge {
     }
     return value;
   }
-  private async loop(): Promise<void> {
+  private retryDelay(error: unknown): number {
+    return error instanceof TelegramError && error.retryAfter
+      ? Math.max(1, error.retryAfter) * 1000
+      : this.retryMs;
+  }
+  private async prepare(): Promise<boolean> {
     const config = this.connection();
-    const identity = await this.telegram.call<{ id: number; username: string }>(
-      "getMe",
-      {},
-      this.signal,
-    );
-    if (identity.id !== config.botId)
-      throw new Error("The bot identity changed");
-    const webhook = await this.telegram.call<{ url: string }>(
-      "getWebhookInfo",
-      {},
-      this.signal,
-    );
-    if (webhook.url) {
-      this.lastError =
-        "This bot has an active webhook. Disconnect its other integration before using polling.";
-      return;
+    while (!this.signal.aborted) {
+      try {
+        const identity = await this.telegram.call<{
+          id: number;
+          username: string;
+        }>("getMe", {}, this.signal);
+        if (identity.id !== config.botId) {
+          this.lastError =
+            "The bot identity changed. Reconnect this bot with its own token.";
+          return false;
+        }
+        const webhook = await this.telegram.call<{ url: string }>(
+          "getWebhookInfo",
+          {},
+          this.signal,
+        );
+        if (webhook.url) {
+          this.lastError =
+            "This bot has an active webhook. Disconnect its other integration before using polling.";
+          return false;
+        }
+        this.lastError = null;
+        return true;
+      } catch (error) {
+        if (this.signal.aborted) return false;
+        if (
+          error instanceof TelegramError &&
+          [401, 403].includes(error.code)
+        ) {
+          this.lastError =
+            "Telegram rejected this bot token. Reconnect it with a valid token.";
+          return false;
+        }
+        this.lastError = "Telegram is temporarily unavailable; retrying.";
+        await pause(this.retryDelay(error), this.signal);
+      }
     }
+    return false;
+  }
+  private async loop(): Promise<void> {
+    if (!(await this.prepare())) return;
     for (const [id, job] of Object.entries(this.store.state.jobs)) {
       if (canResumeFinalEdit(job)) delete job.delivery;
       if (job.message && !job.delivery)
@@ -230,7 +262,7 @@ export class Bridge {
           return;
         }
         this.lastError = "Telegram is temporarily unavailable; retrying.";
-        await pause(5000, this.signal);
+        await pause(this.retryDelay(error), this.signal);
       }
     }
   }
@@ -595,7 +627,7 @@ export class Bridge {
       if (!source?.question || source.question.status !== "pending")
         return "This question has already been answered. Send a new message to continue.";
       const agent = this.router.api.agents.ref(job.agentId!);
-      const snapshot = await refreshLinkedAgent(agent);
+      const snapshot = await this.router.refreshAgent(job.agentId!);
       if (
         !snapshot ||
         snapshot.agent.archivedAt ||
@@ -697,7 +729,7 @@ export class Bridge {
     } else if (job.dispatch !== "sent") {
       const agent = api.agents.ref(id);
       if (!job.dispatch) {
-        let current = await refreshLinkedAgent(agent);
+        let current = await this.router.refreshAgent(id);
         if (
           !current ||
           current.agent.archivedAt ||
@@ -722,7 +754,7 @@ export class Bridge {
             throw new RoutingError(
               "The linked chat is waiting for a permission. Resolve it in Paseo, then send the message again.",
             );
-          current = await refreshLinkedAgent(agent);
+          current = await this.router.refreshAgent(id);
         }
         job.priorQuestionIds = current?.agent.pendingPermissions
           ?.filter((value) => value.kind === "question")
