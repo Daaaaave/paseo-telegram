@@ -41,6 +41,7 @@ export type PluginInvoker = (
 export interface DaemonConnection {
   api: PaseoApi;
   invoke: PluginInvoker;
+  refreshAgent(agentId: string): Promise<void>;
   serverId: string | null;
   close(): Promise<void>;
 }
@@ -115,6 +116,9 @@ export async function connectLocalDaemon(
     serverId: lock.serverId ?? null,
     invoke: (plugin, method, input) =>
       client.invokePluginRpc(plugin, method, input),
+    refreshAgent: async (agentId) => {
+      await client.refreshAgent(agentId);
+    },
     close: async () => {
       await api.dispose();
       await client.close();

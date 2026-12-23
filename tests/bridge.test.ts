@@ -178,6 +178,8 @@ async function fixture(
   connection = config(),
   sharedSdk = sdk(),
   queue = new AgentQueue(),
+  retryMs?: number,
+  resumeAgent?: (agentId: string) => Promise<void>,
 ) {
   const root = await mkdtemp(join(tmpdir(), "paseo-telegram-test-")),
     store = new Store(root),
@@ -194,9 +196,48 @@ async function fixture(
     async () => assert.fail("ordinary routes must work without Bots"),
     null,
   );
-  const router = new Router(sharedSdk.api, bots, store, () => connection);
-  const bridge = new Bridge(telegram, store, router, () => connection, queue);
+  const router = new Router(
+    sharedSdk.api,
+    bots,
+    store,
+    () => connection,
+    undefined,
+    resumeAgent,
+  );
+  const bridge = new Bridge(
+    telegram,
+    store,
+    router,
+    () => connection,
+    queue,
+    retryMs,
+  );
   return { connection, store, telegram, router, bridge, root, ...sharedSdk };
+}
+class FlakyTelegram extends Recorder {
+  failures = 0;
+  failure = new Error("Telegram connection unavailable");
+  override async call<T>(
+    method: string,
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (this.failures > 0) {
+      this.calls.push({ method, payload });
+      if (method === "getMe") {
+        this.failures -= 1;
+        throw this.failure;
+      }
+    }
+    return super.call<T>(method, payload, signal);
+  }
+}
+async function waitFor(predicate: () => boolean, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) assert.fail("timed out waiting for bridge");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 test("one ordinary agent per Telegram group/topic; later messages reuse its history", async () => {
@@ -242,17 +283,28 @@ test("existing chat binding preserves the agent and requires explicit cross-conv
 });
 
 test("a saved non-resident chat resumes before receiving its next Telegram request", async () => {
-  const f = await fixture(config({ kind: "agent", agentId: "saved", sharedHistory: false }));
+  let loaded = false;
+  const resumed: string[] = [];
+  const f = await fixture(
+    config({ kind: "agent", agentId: "saved", sharedHistory: false }),
+    undefined,
+    undefined,
+    undefined,
+    async (id) => {
+      resumed.push(id);
+      loaded = true;
+    },
+  );
   const agent = f.api.agents.ref("saved");
   const snapshot = (await agent.refresh())!;
   const refetch = agent.timeline.refetch;
-  let loaded = false;
   agent.refresh = async () => ({ ...snapshot, agent: { ...snapshot.agent, status: loaded ? "idle" : "closed" } });
   agent.timeline.refetch = async (options) => {
-    loaded = true;
+    assert.equal(loaded, true, "Reading history must not be used to resume the saved chat");
     return refetch(options);
   };
   await f.bridge.handle({ update_id: 1, message: message(-100) });
+  assert.deepEqual(resumed, ["saved"]);
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].id, "saved");
   assert.equal(f.store.state.jobs[1].dispatch, "sent");
@@ -260,15 +312,23 @@ test("a saved non-resident chat resumes before receiving its next Telegram reque
 });
 
 test("a reused workspace chat resumes before dispatch without creating another agent", async () => {
-  const f = await fixture();
+  let loaded = false;
+  const resumed: string[] = [];
+  const f = await fixture(undefined, undefined, undefined, undefined, async (id) => {
+    resumed.push(id);
+    loaded = true;
+  });
   await f.bridge.handle({ update_id: 1, message: message(-100) });
   const agent = f.api.agents.ref(f.sent[0].id);
   const snapshot = (await agent.refresh())!;
   const refetch = agent.timeline.refetch;
-  let loaded = false;
   agent.refresh = async () => ({ ...snapshot, agent: { ...snapshot.agent, status: loaded ? "idle" : "closed" } });
-  agent.timeline.refetch = async (options) => { loaded = true; return refetch(options); };
+  agent.timeline.refetch = async (options) => {
+    assert.equal(loaded, true, "Reading history must not be used to resume the saved chat");
+    return refetch(options);
+  };
   await f.bridge.handle({ update_id: 2, message: message(-100) });
+  assert.deepEqual(resumed, [f.sent[0].id]);
   assert.equal(f.created.length, 1);
   assert.equal(f.sent.length, 2);
   assert.equal(f.sent[0].id, f.sent[1].id);
@@ -1134,4 +1194,75 @@ test("losing a local creation receipt reuses the native idempotent agent instead
   assert.equal(f.created.length, 1);
   assert.equal(f.sent.length, 2);
   assert.equal(f.sent[1].id, original);
+});
+
+test("Telegram receiver retries transient startup failures instead of stopping", async () => {
+  const f = await fixture(config(), sdk(), new AgentQueue(), 1);
+  const telegram = new FlakyTelegram();
+  telegram.failures = 2;
+  const B = new Bridge(
+    telegram,
+    f.store,
+    f.router,
+    () => f.connection,
+    new AgentQueue(),
+    1,
+  );
+  try {
+    B.start();
+    await waitFor(() =>
+      telegram.calls.some((entry) => entry.method === "getUpdates"),
+    );
+    assert.equal(B.running, true);
+    assert.equal(B.lastError, null);
+    assert.equal(
+      telegram.calls.filter((entry) => entry.method === "getMe").length,
+      3,
+    );
+  } finally {
+    await B.stop();
+  }
+});
+
+test("Telegram receiver reports rejected credentials permanently but stays retryable after abort", async () => {
+  const f = await fixture(config(), sdk(), new AgentQueue(), 1);
+  const rejected = new FlakyTelegram();
+  rejected.failures = 1;
+  rejected.failure = new (await import("../server/telegram.ts")).TelegramError(
+    401,
+  );
+  const denied = new Bridge(
+    rejected,
+    f.store,
+    f.router,
+    () => f.connection,
+    new AgentQueue(),
+    1,
+  );
+  denied.start();
+  await waitFor(() => !denied.running);
+  assert.match(denied.lastError!, /rejected this bot token/);
+  assert.equal(
+    rejected.calls.filter((entry) => entry.method === "getMe").length,
+    1,
+  );
+  await denied.stop();
+
+  const offline = new FlakyTelegram();
+  offline.failures = 100;
+  const paused = new Bridge(
+    offline,
+    f.store,
+    f.router,
+    () => f.connection,
+    new AgentQueue(),
+    60_000,
+  );
+  paused.start();
+  await waitFor(() =>
+    offline.calls.some((entry) => entry.method === "getMe"),
+  );
+  await paused.stop();
+  assert.equal(paused.running, false);
+  assert.match(paused.lastError!, /temporarily unavailable; retrying/);
 });

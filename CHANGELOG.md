@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Keep the Telegram receiver available across Paseo, host, and network
+  restarts: retry transient failures while checking the bot identity and
+  webhook instead of stopping permanently, and avoid Node's Happy Eyeballs
+  connection selection timing out on hosts with an unreachable IPv6 endpoint.
+- Resume a dormant saved chat through Paseo's explicit agent refresh request
+  before checking readiness or dispatching a Telegram message. Recent Paseo
+  versions read stored history without starting the provider, so relying on a
+  timeline read left the chat `closed` and reported it as unavailable.
+- Offer dormant (non-archived) Paseo chats in destination choices and resume
+  them during save validation, matching the explicit resume used before
+  dispatch.
+
 ## 0.2.3
 
 - Deliver native clarification answers without waiting behind the foreground

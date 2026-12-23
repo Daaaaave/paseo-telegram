@@ -1,3 +1,12 @@
+import { setDefaultAutoSelectFamily } from "node:net";
+
+// Node 20+ enables Happy Eyeballs (autoSelectFamily) for TCP connections by default.
+// On hosts with a broken or filtered IPv6 route this can make Node's global fetch time
+// out even when the IPv4 endpoint is reachable, which leaves the Telegram receiver unable
+// to start after a daemon/host restart. This plugin runs in its own worker process, so
+// disabling the family autoselection here only affects the connector's outbound requests.
+setDefaultAutoSelectFamily(false);
+
 export class TelegramError extends Error {
   readonly code: number;
   readonly retryAfter?: number;
