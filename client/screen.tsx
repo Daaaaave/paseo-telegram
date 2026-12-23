@@ -911,7 +911,7 @@ function ConnectionEditor({
             value={draft.policy.invocation}
             options={[
               { value: "mentions", label: "Mentions and replies to the bot" },
-              { value: "all", label: "Every text message" },
+              { value: "all", label: "Every message" },
             ]}
             onValueChange={(invocation) => policy({ invocation })}
           />
